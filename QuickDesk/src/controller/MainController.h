@@ -95,6 +95,7 @@ public:
      * Starts Host and Client processes.
      */
     Q_INVOKABLE void initialize();
+    Q_INVOKABLE void releaseRemoteViewResources();
 
     /**
      * @brief Shutdown all components
@@ -113,6 +114,7 @@ public:
      * @brief Disconnect from a remote host
      */
     Q_INVOKABLE void disconnectFromRemoteHost(const QString& deviceId);
+    Q_INVOKABLE void disconnectAll();
 
     /**
      * @brief Refresh access code
@@ -137,6 +139,7 @@ public:
     // Property getters
     ServerManager* serverManager() const;
     HostManager* hostManager() const;
+    SkillHostManager* skillHostManager() const;
     ClientManager* clientManager() const;
     DeviceRecorder* deviceRecorder() const;
     TurnServerManager* turnServerManager() const;
@@ -335,6 +338,68 @@ private:
         qint64 startTimeMs = 0;
     };
     QHash<QString, ConnectionTrack> m_connectionTracks;
+
+    // Session intent (key = deviceId): the credentials of an active session,
+    // so a crashed/auto-restarted client process can re-establish it.
+    struct SessionIntent {
+        QString accessCode;
+        QString serverUrl;
+        quint64 generation = 0;
+    };
+    QHash<QString, SessionIntent> m_sessionIntents;
+    quint64 m_sessionIntentGeneration = 0;
+    enum class ClientRecycleState { Idle, Draining, Restarting };
+    ClientRecycleState m_clientRecycleState = ClientRecycleState::Idle;
+    bool m_clientHelloReady = false;
+    bool m_clientHadSessions = false;
+    quint64 m_clientProcessGeneration = 0;
+    int m_clientDisconnectAllRequests = 0;
+    QTimer m_clientRecycleDrainTimer;
+    QTimer m_clientReadyTimer;
+    QMetaObject::Connection m_clientHelloWaitConnection;
+    struct QueuedClientConnection {
+        quint64 generation;
+        bool allowRefreshRetry;
+    };
+    QHash<QString, QueuedClientConnection> m_queuedClientConnections;
+    QHash<QString, quint64> m_clientSessionGenerations;
+    void maybeRecycleClientProcess();
+    void cancelClientRecycleDrain();
+    void onClientDrainCompleted();
+    void onClientDrainTimeout();
+    void onClientReadyTimeout();
+    void onClientHelloResponse(const QString& version);
+    bool deferClientConnection(const QString& deviceId, quint64 generation,
+                               quint64 clientGeneration, bool allowRefreshRetry);
+    void flushQueuedClientConnections();
+    bool isCurrentSessionIntent(const QString& deviceId, quint64 generation) const;
+    QStringList m_crashRecoveryQueue;  // deviceIds to restore after client restart
+    QHash<QString, int> m_crashRecoveryTries;  // per-device recovery attempts
+    QHash<QString, int> m_crashRecoveryWaits;  // per-device waits for host re-registration
+    int m_crashRecoveryAttempts = 0;
+    void runCrashRecovery();
+    void scheduleCrashRecoveryAttempt(const QString& deviceId, int delayMs);
+    bool handleRecoveryFailure(const QString& deviceId,
+                               const QString& code,
+                               const QString& detail);
+    void finishCrashRecovery(const QString& deviceId,
+                             const QString& code,
+                             const QString& detail);
+
+    // Host signaling watchdog: the Chromium host tears down its network
+    // service on a fatal signaling error and does not re-register on its
+    // own, so Qt re-sends "connect" when the host reports DISCONNECTED.
+    void onHostStateChanged();
+    void armHostSignaling(const QString& url, const QString& savedAccessCode);
+    void scheduleHostSignalingRecovery(int delayMs);
+    void attemptHostSignalingRecovery();
+    QTimer* m_hostSignalingWatchdog = nullptr;
+    QString m_hostSignalingUrl;
+    QString m_hostSignalingSavedCode;
+    bool m_hostSignalingArmed = false;
+    int m_hostSignalingRecoveryAttempts = 0;
+    bool m_hostSignalingLossReported = false;
+    bool m_hostSignalingResetSent = false;
 };
 
 } // namespace quickdesk

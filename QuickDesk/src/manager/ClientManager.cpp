@@ -4,11 +4,14 @@
 #include "ClientManager.h"
 #include "ClipboardFiles.h"
 #include "NativeMessaging.h"
+#include "component/CursorImageProvider.h"
 #include "core/localconfigcenter.h"
 #include "infra/log/log.h"
 #include <QUuid>
 #include <QWindow>
 #include <QCoreApplication>
+#include <QElapsedTimer>
+#include <QEventLoop>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QDir>
@@ -21,6 +24,12 @@
 #include <QMimeData>
 #include <QStandardPaths>
 #include <QUrl>
+#include <QTimer>
+#include <cmath>
+
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 namespace quickdesk {
 
@@ -48,11 +57,17 @@ ClientManager::ClientManager(QObject* parent)
         const QString id = connectionIdFor(deviceId);
         m_fileTransfers.reconcileSession(id, deviceId, state == "connected",
                                          state == "disconnected" || state == "failed");
+        if (state == "disconnected" || state == "failed") {
+            cancelTransportRestartRequests(deviceId, "SESSION_ENDED");
+        }
     });
 }
 
 void ClientManager::setMessaging(NativeMessaging* messaging)
 {
+    ++m_restartMessagingGeneration;
+    setTransportRestartCapabilities(false, false);
+    cancelTransportRestartRequests(QString(), "MESSAGING_RESET");
     if (m_messaging != messaging) {
         if (!m_captureDevice.isEmpty()) setKeyboardCapture(m_captureDevice, nullptr, false);
         m_keyboardCaptureSupported = false;
@@ -70,16 +85,26 @@ void ClientManager::setMessaging(NativeMessaging* messaging)
                 this, &ClientManager::onMessageReceived);
         connect(m_messaging, &NativeMessaging::errorOccurred,
                 this, &ClientManager::onMessagingError);
+        connect(m_messaging, &QObject::destroyed, this, [this]() {
+            ++m_restartMessagingGeneration;
+            setTransportRestartCapabilities(false, false);
+            cancelTransportRestartRequests(QString(), "MESSAGING_RESET");
+        });
     } else {
         QStringList deviceIds = m_connections.keys();
         for (const auto& devId : deviceIds) {
             emit connectionStateChanged(devId, "disconnected", QJsonObject());
-            m_sharedMemoryManager->detach(devId);
+            removeConnection(devId);
             emit connectionRemoved(devId);
         }
         m_connections.clear();
         m_connIdToDeviceId.clear();
         m_activeDeviceId.clear();
+
+        if (m_disconnectAllPending) {
+            m_disconnectAllPending = false;
+            emit disconnectAllCompleted();
+        }
 
         if (!deviceIds.isEmpty()) {
             emit connectionCountChanged();
@@ -178,24 +203,28 @@ QString ClientManager::connectToHost(const QString& deviceId,
 
 void ClientManager::disconnectFromHost(const QString& deviceId)
 {
-    if (!m_messaging || !m_messaging->isReady()) {
-        return;
-    }
-
     QString connId = connectionIdFor(deviceId);
-    if (connId.isEmpty()) return;
 
-    QJsonObject message;
-    message["type"] = "disconnectFromHost";
-    message["connectionId"] = connId;
-    m_messaging->sendMessage(message);
+    if (!m_messaging || !m_messaging->isReady()) {
+        LOG_WARN("disconnectFromHost({}): client messaging unavailable, dropping connection locally",
+                 deviceId.toStdString());
+    } else if (connId.isEmpty()) {
+        LOG_WARN("disconnectFromHost({}): no tracked connection, dropping connection locally",
+                 deviceId.toStdString());
+    } else {
+        QJsonObject message;
+        message["type"] = "disconnectFromHost";
+        message["connectionId"] = connId;
+        m_messaging->sendMessage(message);
+        LOG_INFO("Disconnect requested: device={} connectionId={}",
+                 deviceId.toStdString(), connId.toStdString());
+    }
 
     if (m_connections.contains(deviceId)) {
         m_connections[deviceId].rtcState = RtcStatus::Disconnected;
         emit connectionStateChanged(deviceId, "disconnected", QJsonObject());
     }
 
-    m_sharedMemoryManager->detach(deviceId);
     removeConnection(deviceId);
 
     emit connectionCountChanged();
@@ -214,18 +243,20 @@ void ClientManager::disconnectFromHost(const QString& deviceId)
 void ClientManager::disconnectAll()
 {
     if (!m_messaging || !m_messaging->isReady()) {
-        return;
+        LOG_WARN("disconnectAll: client messaging unavailable, clearing connections locally");
+        m_disconnectAllPending = false;
+    } else {
+        QJsonObject message;
+        message["type"] = "disconnectAll";
+        m_disconnectAllPending = true;
+        m_messaging->sendMessage(message);
     }
-
-    QJsonObject message;
-    message["type"] = "disconnectAll";
-    m_messaging->sendMessage(message);
 
     QStringList deviceIds = m_connections.keys();
     for (const auto& devId : deviceIds) {
         m_connections[devId].rtcState = RtcStatus::Disconnected;
         emit connectionStateChanged(devId, "disconnected", QJsonObject());
-        m_sharedMemoryManager->detach(devId);
+        removeConnection(devId);
         emit connectionRemoved(devId);
     }
     m_connections.clear();
@@ -235,6 +266,29 @@ void ClientManager::disconnectAll()
     emit connectionCountChanged();
     emit activeConnectionChanged();
     emit connectionListChanged();
+    if (!m_disconnectAllPending) {
+        emit disconnectAllCompleted();
+    }
+}
+
+bool ClientManager::waitForDisconnectAll(int timeoutMs)
+{
+    if (!m_disconnectAllPending) {
+        return true;
+    }
+
+    QElapsedTimer timer;
+    timer.start();
+    while (m_disconnectAllPending && timer.elapsed() < timeoutMs) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+    }
+
+    if (m_disconnectAllPending) {
+        LOG_WARN("Timed out after {} ms waiting for the client to acknowledge disconnectAll",
+                 timeoutMs);
+        return false;
+    }
+    return true;
 }
 
 void ClientManager::sendHello(const QString& deviceId,
@@ -266,6 +320,146 @@ void ClientManager::sendMouseMove(const QString& deviceId, int x, int y)
     sendMouseEvent(deviceId, "move", x, y, 0, 0, 0);
 }
 
+QString ClientManager::requestIceRestart(const QString& deviceId)
+{
+    return requestTransportRestart(deviceId, QStringLiteral("ice"));
+}
+
+QString ClientManager::requestSdpRestart(const QString& deviceId)
+{
+    return requestTransportRestart(deviceId, QStringLiteral("sdp"));
+}
+
+bool ClientManager::isTransportRestartPending(const QString& deviceId) const
+{
+    for (const auto& pending : m_pendingTransportRestarts) {
+        if (pending.deviceId == deviceId) return true;
+    }
+    return false;
+}
+
+QString ClientManager::requestTransportRestart(const QString& deviceId,
+                                              const QString& restartType)
+{
+    QString errorCode;
+    if (!(restartType == "ice" ? m_iceRestartSupported : m_sdpRestartSupported)) {
+        errorCode = "UNSUPPORTED";
+    } else if (!m_messaging || !m_messaging->isReady()) {
+        errorCode = "NOT_READY";
+    } else if (deviceId.isEmpty() || connectionIdFor(deviceId).isEmpty() ||
+               getConnectionRtcState(deviceId) != RtcStatus::Connected) {
+        errorCode = "NOT_CONNECTED";
+    } else if (isTransportRestartPending(deviceId)) {
+        errorCode = "BUSY";
+    }
+    if (!errorCode.isEmpty()) {
+        emit transportRestartResult(deviceId, {
+            {"requestId", QString()}, {"restartType", restartType},
+            {"accepted", false}, {"hostAcknowledged", false},
+            {"transportReady", false}, {"sent", false},
+            {"status", "rejected"}, {"errorCode", errorCode}
+        });
+        return {};
+    }
+
+    const QString requestId = "restart_" + QUuid::createUuid().toString(QUuid::WithoutBraces);
+    auto* timeout = new QTimer(this);
+    timeout->setSingleShot(true);
+    PendingTransportRestart pending;
+    pending.deviceId = deviceId;
+    pending.connectionId = connectionIdFor(deviceId);
+    pending.restartType = restartType;
+    pending.messagingGeneration = m_restartMessagingGeneration;
+    pending.timeout = timeout;
+    m_pendingTransportRestarts.insert(requestId, pending);
+    connect(timeout, &QTimer::timeout, this, [this, requestId]() {
+        finishTransportRestartRequest(requestId, false, "timeout", "TIMEOUT");
+    });
+    timeout->start(5000);
+    m_messaging->sendMessage({
+        {"type", restartType == "ice" ? "requestIceRestart" : "requestSdpRestart"},
+        {"connectionId", pending.connectionId}, {"requestId", requestId}
+    });
+    if (!m_pendingTransportRestarts.contains(requestId)) return {};
+    m_pendingTransportRestarts[requestId].sent = true;
+    emit transportRestartPendingChanged(deviceId);
+    return requestId;
+}
+
+void ClientManager::setTransportRestartCapabilities(bool ice, bool sdp)
+{
+    if (m_iceRestartSupported == ice && m_sdpRestartSupported == sdp) return;
+    m_iceRestartSupported = ice;
+    m_sdpRestartSupported = sdp;
+    emit transportRestartCapabilitiesChanged();
+}
+
+void ClientManager::cancelTransportRestartRequests(const QString& deviceId,
+                                                  const QString& errorCode)
+{
+    const auto requestIds = m_pendingTransportRestarts.keys();
+    for (const auto& requestId : requestIds) {
+        const auto pending = m_pendingTransportRestarts.constFind(requestId);
+        if (pending != m_pendingTransportRestarts.cend() &&
+            (deviceId.isEmpty() || pending->deviceId == deviceId)) {
+            finishTransportRestartRequest(requestId, false, "cancelled", errorCode);
+        }
+    }
+}
+
+void ClientManager::finishTransportRestartRequest(const QString& requestId, bool accepted,
+                                                 const QString& status,
+                                                 const QString& errorCode,
+                                                 bool transportReady)
+{
+    auto it = m_pendingTransportRestarts.find(requestId);
+    if (it == m_pendingTransportRestarts.end()) return;
+    const auto pending = it.value();
+    m_pendingTransportRestarts.erase(it);
+    if (pending.timeout) {
+        pending.timeout->stop();
+        pending.timeout->deleteLater();
+    }
+    emit transportRestartPendingChanged(pending.deviceId);
+    QVariantMap result {
+        {"requestId", requestId}, {"restartType", pending.restartType},
+        {"accepted", accepted}, {"hostAcknowledged", false},
+        {"transportReady", transportReady}, {"sent", pending.sent}, {"status", status}
+    };
+    if (!errorCode.isEmpty()) result.insert("errorCode", errorCode);
+    emit transportRestartResult(pending.deviceId, result);
+}
+
+void ClientManager::handleTransportRestartResponse(const QJsonObject& message)
+{
+    const QString requestId = message.value("requestId").toString();
+    const auto it = m_pendingTransportRestarts.constFind(requestId);
+    if (requestId.isEmpty() || it == m_pendingTransportRestarts.cend()) return;
+    const auto pending = it.value();
+    if (message.value("connectionId").toString() != pending.connectionId ||
+        message.value("restartType").toString() != pending.restartType) return;
+    if (pending.messagingGeneration != m_restartMessagingGeneration ||
+        connectionIdFor(pending.deviceId) != pending.connectionId ||
+        getConnectionRtcState(pending.deviceId) != RtcStatus::Connected) {
+        finishTransportRestartRequest(requestId, false, "cancelled", "SESSION_CHANGED");
+        return;
+    }
+    const bool accepted = message.value("accepted").toBool();
+    const QString status = message.value("status").toString();
+    const bool ready = message.value("transportReady").toBool();
+    const QString errorCode = message.value("errorCode").toString();
+    if (!message.value("accepted").isBool() ||
+        !message.value("hostAcknowledged").isBool() ||
+        message.value("hostAcknowledged").toBool() ||
+        !message.value("transportReady").isBool() ||
+        (accepted && (status != "requested" || !ready || !errorCode.isEmpty())) ||
+        (!accepted && (status != "rejected" || errorCode.isEmpty()))) {
+        finishTransportRestartRequest(requestId, false, "rejected", "INVALID_RESPONSE");
+        return;
+    }
+    finishTransportRestartRequest(requestId, accepted, status, errorCode, ready);
+}
+
 void ClientManager::sendMousePress(const QString& deviceId, int x, int y, int button)
 {
     sendMouseEvent(deviceId, "press", x, y, button, 0, 0);
@@ -283,11 +477,13 @@ void ClientManager::sendMouseWheel(const QString& deviceId, int x, int y, int de
 
 void ClientManager::sendKeyPress(const QString& deviceId, int nativeScanCode, int lockStates)
 {
+    if (nativeScanCode <= 0) return;
     sendKeyboardEvent(deviceId, "press", nativeScanCode, lockStates);
 }
 
 void ClientManager::sendKeyRelease(const QString& deviceId, int nativeScanCode, int lockStates)
 {
+    if (nativeScanCode <= 0) return;
     sendKeyboardEvent(deviceId, "release", nativeScanCode, lockStates);
 }
 
@@ -296,19 +492,20 @@ void ClientManager::releaseAllInput(const QString& deviceId)
     sendAction(deviceId, "releaseAllInputAction");
 }
 
-void ClientManager::syncClipboard(const QString& deviceId, const QString& text)
+bool ClientManager::syncClipboard(const QString& deviceId, const QString& text)
 {
     if (!m_messaging || !m_messaging->isReady()) {
-        return;
+        return false;
     }
     QString connId = connectionIdFor(deviceId);
-    if (connId.isEmpty()) return;
+    if (connId.isEmpty()) return false;
 
     QJsonObject message;
     message["type"] = "clipboardSync";
     message["connectionId"] = connId;
     message["text"] = text;
     m_messaging->sendMessage(message);
+    return true;
 }
 
 void ClientManager::sendSkillCommand(const QString& deviceId,
@@ -773,6 +970,11 @@ QStringList ClientManager::connectedDeviceIds() const
     return m_connections.keys();
 }
 
+bool ClientManager::isMessagingReady() const
+{
+    return m_messaging && m_messaging->isReady();
+}
+
 RtcStatus::Status ClientManager::getConnectionRtcState(const QString& deviceId) const
 {
     if (m_connections.contains(deviceId)) {
@@ -830,6 +1032,8 @@ void ClientManager::onMessageReceived(const QJsonObject& message)
         handleKeyboardCaptureState(message);
     } else if (type == "helloResponse") {
         handleHelloResponse(message);
+    } else if (type == "transportRestartResponse") {
+        handleTransportRestartResponse(message);
     } else if (type == "signalingStateChanged") {
         handleSignalingStateChanged(message);
     } else if (type == "connectToHostResponse") {
@@ -897,6 +1101,9 @@ void ClientManager::onMessageReceived(const QJsonObject& message)
 
 void ClientManager::onMessagingError(const QString& error)
 {
+    ++m_restartMessagingGeneration;
+    setTransportRestartCapabilities(false, false);
+    cancelTransportRestartRequests(QString(), "MESSAGING_ERROR");
     const QString capturedDevice = m_captureDevice;
     m_captureDevice.clear();
     m_captureActive = m_capturePasteHeld = m_keyboardCaptureSupported = false;
@@ -928,19 +1135,40 @@ QString ClientManager::generateConnectionId()
 
 void ClientManager::removeConnection(const QString& deviceId)
 {
+    cancelTransportRestartRequests(deviceId, "SESSION_ENDED");
     if (deviceId == m_captureDevice) setKeyboardCapture(deviceId, nullptr, false);
     m_fileTransfers.endSession(connectionIdFor(deviceId));
+    m_sharedMemoryManager->detach(deviceId);
+    if (auto* cursorProvider = CursorImageProvider::instance()) {
+        cursorProvider->clearCursor(deviceId);
+    }
     auto it = m_connections.find(deviceId);
     if (it != m_connections.end()) {
         m_connIdToDeviceId.remove(it->connectionId);
         m_connections.erase(it);
     }
+
+#if defined(__GLIBC__)
+    // Let delegates and their last decoded frame leave the signal stack first.
+    QTimer::singleShot(0, this, []() { malloc_trim(0); });
+#endif
 }
 
 // --- Message handlers ---
 
 void ClientManager::handleHelloResponse(const QJsonObject& message)
 {
+    setTransportRestartCapabilities(message.value("requestIceRestartSupported").toBool(false),
+                                    message.value("requestSdpRestartSupported").toBool(false));
+    if (!m_iceRestartSupported || !m_sdpRestartSupported) {
+        const auto requestIds = m_pendingTransportRestarts.keys();
+        for (const auto& requestId : requestIds) {
+            const auto pending = m_pendingTransportRestarts.value(requestId);
+            if (!(pending.restartType == "ice" ? m_iceRestartSupported : m_sdpRestartSupported)) {
+                finishTransportRestartRequest(requestId, false, "cancelled", "UNSUPPORTED");
+            }
+        }
+    }
     m_keyboardCaptureSupported = message.value("keyboardCapture").toBool();
     emit keyboardCaptureChanged();
     QString version = message["version"].toString();
@@ -1076,6 +1304,15 @@ void ClientManager::handleConnectionListChanged(const QJsonObject& message)
             current.rtcState == RtcStatus::Connected,
             current.rtcState == RtcStatus::Disconnected || current.rtcState == RtcStatus::Failed);
 
+    const auto requestIds = m_pendingTransportRestarts.keys();
+    for (const auto& requestId : requestIds) {
+        const auto pending = m_pendingTransportRestarts.value(requestId);
+        if (connectionIdFor(pending.deviceId) != pending.connectionId ||
+            getConnectionRtcState(pending.deviceId) != RtcStatus::Connected) {
+            finishTransportRestartRequest(requestId, false, "cancelled", "SESSION_CHANGED");
+        }
+    }
+
     emit connectionCountChanged();
     emit connectionListChanged();
 }
@@ -1191,8 +1428,6 @@ void ClientManager::handleHostDisconnected(const QJsonObject& message)
         emit connectionStateChanged(deviceId, "disconnected", QJsonObject());
     }
     
-    m_sharedMemoryManager->detach(deviceId);
-    
     removeConnection(deviceId);
     emit connectionCountChanged();
     emit connectionRemoved(deviceId);
@@ -1259,6 +1494,8 @@ void ClientManager::handleDisconnectAllResponse(const QJsonObject& message)
 {
     Q_UNUSED(message);
     LOG_INFO("Disconnect all response received");
+    m_disconnectAllPending = false;
+    emit disconnectAllCompleted();
 }
 
 void ClientManager::handleCursorShapeChanged(const QJsonObject& message)
@@ -1285,16 +1522,14 @@ void ClientManager::handlePerformanceStatsUpdate(const QJsonObject& message)
     if (deviceId.isEmpty()) return;
 
     QVariantMap stats;
-    stats["captureMs"]      = message["captureMs"].toDouble();
-    stats["encodeMs"]       = message["encodeMs"].toDouble();
-    stats["networkDelayMs"] = message["networkDelayMs"].toDouble();
-    stats["decodeMs"]       = message["decodeMs"].toDouble();
-    stats["paintMs"]        = message["paintMs"].toDouble();
-    stats["totalLatencyMs"] = message["totalLatencyMs"].toDouble();
-    stats["inputRoundtripMs"] = message["inputRoundtripMs"].toDouble();
-    stats["bandwidthKbps"]  = message["bandwidthKbps"].toDouble();
-    stats["frameRate"]      = message["frameRate"].toDouble();
-    stats["packetRate"]     = message["packetRate"].toDouble();
+    for (const auto* key : {"captureMs", "encodeMs", "networkDelayMs", "decodeMs",
+                            "paintMs", "totalLatencyMs", "inputRoundtripMs",
+                            "bandwidthKbps", "frameRate", "packetRate"}) {
+        const auto value = message.value(QLatin1String(key));
+        if (value.isDouble() && std::isfinite(value.toDouble()) && value.toDouble() >= 0) {
+            stats.insert(QLatin1String(key), value.toDouble());
+        }
+    }
     stats["codec"]              = message["codec"].toString("Unknown");
     stats["frameQuality"]       = message["frameQuality"].toInt(-1);
     stats["encodedRectWidth"]   = message["encodedRectWidth"].toInt();
@@ -1402,9 +1637,9 @@ void ClientManager::sendMouseEvent(const QString& deviceId, const QString& event
 void ClientManager::sendKeyboardEvent(const QString& deviceId, const QString& eventType,
                                       int nativeScanCode, int lockStates)
 {
-    // Pending and active capture both own the physical keyboard. Captured
-    // events use the sequence/ack path below, never the QML event path.
-    if (deviceId == m_captureDevice) return;
+    // No keyboard-capture guard here: the QML path already skips captured
+    // devices, and API-injected input must still reach the remote while a
+    // local fullscreen capture is active.
     if (!m_messaging || !m_messaging->isReady()) {
         return;
     }
